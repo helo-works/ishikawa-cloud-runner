@@ -1,0 +1,50 @@
+name: Cloud transfer verification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cloud-transfer.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  transfer:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Process public sample and verify archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 - <<'PY'
+          import hashlib, json, pathlib, zipfile
+          source = pathlib.Path("samples/transfer-probe.json").read_bytes()
+          sample = json.loads(source)
+          assert sample["sample"] == "public-transfer-test"
+          result = {"input_sha256": hashlib.sha256(source).hexdigest(), "sum": sum(sample["values"]), "status": "PASS"}
+          assert result["sum"] == 17
+          out = pathlib.Path("delivery")
+          out.mkdir()
+          archive = out / "public-transfer-probe.zip"
+          with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+              z.writestr("result.json", json.dumps(result, sort_keys=True))
+          with zipfile.ZipFile(archive) as z:
+              assert z.testzip() is None
+              assert json.loads(z.read("result.json")) == result
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          (out / "SHA256SUMS").write_text(digest + "  " + archive.name + "\n")
+          print("INPUT_SHA256=" + result["input_sha256"])
+          print("OUTPUT_SHA256=" + digest)
+          print("TRANSFER_PROBE_PASS")
+          PY
+      - name: Publish public test artifact only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cloud-transfer-probe
+          path: delivery/
+          if-no-files-found: error
+          retention-days: 1
