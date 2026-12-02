@@ -1,0 +1,54 @@
+name: Cloud parallel verification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cloud-parallel.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: cloud-parallel-verification
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: ${{ github.event.repository.private == false }}
+    name: Verify ${{ matrix.task }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [addon, archive, audit]
+    env:
+      PROBE_TASK: ${{ matrix.task }}
+    steps:
+      - name: Verify isolated hosted execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib, tempfile, time, zipfile
+          def now():
+              return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          task = os.environ["PROBE_TASK"]
+          start = now()
+          print("PROBE_START=" + start, flush=True)
+          print("RUNNER_NAME=" + os.environ["RUNNER_NAME"], flush=True)
+          with tempfile.TemporaryDirectory() as d:
+              p = pathlib.Path(d) / "probe.zip"
+              expected = json.dumps({"task": task, "probe": True}).encode()
+              with zipfile.ZipFile(p, "w") as z:
+                  z.writestr("probe.json", expected)
+              with zipfile.ZipFile(p) as z:
+                  assert z.testzip() is None
+                  assert z.read("probe.json") == expected
+              print("ZIP_SHA256=" + hashlib.sha256(p.read_bytes()).hexdigest(), flush=True)
+              # Brief bounded overlap window to verify simultaneous allocation.
+              time.sleep(20)
+          end = now()
+          print("PROBE_END=" + end, flush=True)
+          print("PARALLEL_PROBE_PASS", flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"### {task}: PASS\nRunner: {os.environ['RUNNER_NAME']}\nStart: {start}\nEnd: {end}\n")
+          PY
