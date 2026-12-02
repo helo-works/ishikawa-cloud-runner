@@ -1,0 +1,34 @@
+name: Cloud runner smoke test
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: cloud-smoke
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify hosted runner and Python ZIP processing
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 - <<'PY'
+          import hashlib, os, pathlib, shutil, sys, tempfile, zipfile
+          with tempfile.TemporaryDirectory() as d:
+              archive = pathlib.Path(d) / "probe.zip"
+              data = b"Ishikawa public cloud runner smoke test"
+              with zipfile.ZipFile(archive, "w") as z:
+                  z.writestr("probe.txt", data)
+              with zipfile.ZipFile(archive) as z:
+                  assert z.testzip() is None
+                  assert z.read("probe.txt") == data
+              ram = next(x.strip() for x in pathlib.Path("/proc/meminfo").read_text().splitlines() if x.startswith("MemTotal:"))
+              summary = f"Python: {sys.version.split()[0]}\nCPU: {os.cpu_count()}\n{ram}\nFree disk: {shutil.disk_usage(d).free // (1024**3)} GiB\nZIP SHA256: {hashlib.sha256(archive.read_bytes()).hexdigest()}\nCLOUD_SMOKE_PASS"
+              print(summary)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write("### Cloud smoke test\n\n```\n" + summary + "\n```\n")
+          PY
