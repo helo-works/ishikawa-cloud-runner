@@ -1,0 +1,73 @@
+name: Recover verified cloud16 assembly
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cloud16-assembly-recovery.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  assemble:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version
+      - name: Download all public render shards
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: eevee16-shard-*
+          run-id: 46939139132
+          github-token: ${{ github.token }}
+          path: shards
+      - name: Verify every frame and assemble ordered MP4
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p frames delivery
+          python3 - <<'PY'
+          import hashlib,json,pathlib,shutil,statistics
+          root=pathlib.Path('shards')
+          out=pathlib.Path('frames')
+          seen=set(); records=[]
+          for shard in range(16):
+              p=root/f'eevee16-shard-{shard}'
+              j=json.loads((p/'benchmark.json').read_text())
+              assert j['shard']==shard and j['resolution']==[640,360] and j['samples']==12
+              assert [f['frame'] for f in j['frames']]==list(range(shard*3,shard*3+3))
+              for f in j['frames']:
+                  i=f['frame']; assert i not in seen
+                  src=p/f'frame_{i:03d}.png'
+                  b=src.read_bytes()
+                  assert len(b)==f['bytes'] and hashlib.sha256(b).hexdigest()==f['sha256']
+                  assert b[:8]==bytes.fromhex('89504e470d0a1a0a')
+                  assert int.from_bytes(b[16:20],'big')==640 and int.from_bytes(b[20:24],'big')==360
+                  shutil.copyfile(src,out/src.name)
+                  seen.add(i); records.append(f)
+          assert seen==set(range(48))
+          warm=[f['seconds'] for f in records if f['frame']%3]
+          result={'shards':16,'frames':48,'verified_sha256':48,'warm_median_seconds':statistics.median(warm),'warm_min_seconds':min(warm),'warm_max_seconds':max(warm),'total_render_seconds':sum(f['seconds'] for f in records),'records':records}
+          pathlib.Path('delivery/benchmark.json').write_text(json.dumps(result,indent=2))
+          print('ASSEMBLY_INPUT_PASS',json.dumps({k:v for k,v in result.items() if k!='records'}))
+          PY
+          ffmpeg -v error -y -framerate 24 -start_number 0 -i frames/frame_%03d.png -c:v libx264 -crf 18 -pix_fmt yuv420p -movflags +faststart delivery/public-cloud16-test.mp4
+          ffprobe -v error -show_entries stream=codec_type,width,height,nb_frames,duration -of json delivery/public-cloud16-test.mp4 | tee delivery/ffprobe.json
+          python3 - <<'PY'
+          import json
+          v=json.load(open('delivery/ffprobe.json'))['streams'][0]
+          assert v['codec_type']=='video' and v['width']==640 and v['height']==360 and int(v['nb_frames'])==48 and abs(float(v['duration'])-2)<0.01
+          PY
+          ffmpeg -v error -xerror -i delivery/public-cloud16-test.mp4 -f null -
+          (cd delivery && sha256sum public-cloud16-test.mp4 benchmark.json ffprobe.json > SHA256SUMS)
+          echo ASSEMBLY_MP4_PASS
+      - name: Upload verified public video and benchmark
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cloud16-verified-video-recovered
+          path: delivery/
+          if-no-files-found: error
+          retention-days: 1
