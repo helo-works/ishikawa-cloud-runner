@@ -1,0 +1,91 @@
+name: VIGIL R05 prototypes
+on:
+  push:
+    paths: ['.github/workflows/vigil-r05.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  prototype:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        variant: [cross, reverse, link]
+    steps:
+      - run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          pip install numpy pillow
+      - env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          mkdir -p delivery
+          python - <<'PY'
+          import numpy as np, math, json, struct, os
+          from PIL import Image, ImageDraw
+          from pathlib import Path
+          v=os.environ['VARIANT']; out=Path('delivery')
+          nodes=[]; meshes=[]; views=[]; acc=[]; buf=bytearray(); channels=[]; samplers=[]; parts=[]
+          mats=[{'pbrMetallicRoughness':{'baseColorFactor':c,'metallicFactor':.7,'roughnessFactor':.3}} for c in [[.72,.78,.85,1],[.08,.11,.16,1],[.1,.8,1,1]]]
+          mats[2]['emissiveFactor']=[.1,.8,1]
+          def add(a,typ,component):
+              a=np.asarray(a,dtype=np.float32 if component==5126 else np.uint16); b=a.tobytes(); i=len(views); views.append(dict(buffer=0,byteOffset=len(buf),byteLength=len(b)));buf.extend(b)
+              while len(buf)%4:buf.append(0)
+              d=dict(bufferView=i,componentType=component,count=len(a),type=typ)
+              if typ=='VEC3' or typ=='SCALAR' and component==5126:d.update(min=np.atleast_1d(a.min(axis=0)).tolist(),max=np.atleast_1d(a.max(axis=0)).tolist())
+              acc.append(d);return len(acc)-1
+          def node(name,**kw):
+              nodes.append(dict(name=name,**kw));return len(nodes)-1
+          root=node('Fixed core',children=[])
+          def beam(parent,a,b,w,d,mat):
+              a,b=np.array(a),np.array(b); u=b-a; u=u/np.linalg.norm(u); n=np.array([-u[1],u[0],0]);n=n/np.linalg.norm(n)*w/2; z=np.array([0,0,d/2])
+              p=np.array([q+s*n+t*z for q in [a,b] for s,t in [(-1,-1),(1,-1),(1,1),(-1,1)]])
+              f=np.array([0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,1,2,6,1,6,5,2,3,7,2,7,6,3,0,4,3,4,7])
+              meshes.append({'primitives':[dict(attributes={'POSITION':add(p,'VEC3',5126)},indices=add(f,'SCALAR',5123),material=mat)]})
+              j=node('Faceted rail',mesh=len(meshes)-1);nodes[parent]['children'].append(j);parts.append((parent,p,f.reshape(-1,3),mat))
+          for x in [-.23,.23]:beam(root,[x,-.48,0],[x,.48,0],.26,.28,0)
+          beam(root,[0,-.35,.17],[0,.35,.17],.16,.16,2)
+          groups=[]
+          for k in range(2):
+              g=node('Independent frame '+str(k),children=[]);nodes[root]['children'].append(g);groups.append(g)
+              r=1.1-k*.23
+              poly=np.array([[0,1.6], [.8,.95],[1.05,.12],[.65,-1.1],[0,-1.6],[-.65,-1.1],[-1.05,.12],[-.8,.95]])*r
+              for a,b in zip(poly,np.roll(poly,-1,axis=0)):
+                  z=.28+k*.28
+                  beam(g,[*a,z],[*b,z],.16,.17,0)
+                  beam(g,[*a,z+.09],[*b,z+.09],.035,.025,2)
+          def quat(axis,ang):
+              return np.array([*(np.array(axis)*math.sin(ang/2)),math.cos(ang/2)])
+          def pose(k,t):
+              if v=='cross': return quat([0,1,0],(1 if k==0 else -1)*t*1.05)
+              if v=='reverse':return quat([1,0,0],(1 if k==0 else -1)*t*2.4)
+              return quat([0,0,1],(1 if k==0 else -1)*t*.9)
+          times=add([0,2.2],'SCALAR',5126)
+          for k,g in enumerate(groups):
+              samplers.append(dict(input=times,output=add([pose(k,0),pose(k,1)],'VEC4',5126),interpolation='LINEAR'));channels.append(dict(sampler=k,target=dict(node=g,path='rotation')))
+          doc=dict(asset={'version':'2.0'},scene=0,scenes=[{'nodes':[root]}],nodes=nodes,meshes=meshes,materials=mats,accessors=acc,bufferViews=views,buffers=[{'byteLength':len(buf)}],animations=[dict(samplers=samplers,channels=channels)])
+          j=json.dumps(doc,separators=(',',':')).encode();j+=b' '*((-len(j))%4)
+          glb=struct.pack('<4sII',b'glTF',2,12+8+len(j)+8+len(buf))+struct.pack('<I4s',len(j),b'JSON')+j+struct.pack('<I4s',len(buf),b'BIN\0')+buf
+          (out/(v+'.glb')).write_bytes(glb)
+          def render(t):
+              im=Image.new('RGB',(640,640),(19,24,33));dr=ImageDraw.Draw(im); faces=[]
+              for parent,p,f,m in parts:
+                  if parent in groups:
+                      q=pose(groups.index(parent),t); u=q[:3];p=p+2*np.cross(u,np.cross(u,p)+q[3]*p)
+                  x=p[:,0]*.94+p[:,2]*.34;y=p[:,1]*.96-p[:,2]*.22;depth=p[:,2]*.9-p[:,0]*.34
+                  for tri in f:
+                      n=np.cross(p[tri[1]]-p[tri[0]],p[tri[2]]-p[tri[0]]);n=n/(np.linalg.norm(n)+1e-9)
+                      c=np.array([[185,200,218],[35,45,60],[35,220,255]][m]);c=tuple(np.clip(c*(.65+.35*abs(n[2])) if m!=2 else c,0,255).astype(int))
+                      faces.append((depth[tri].mean(),[(320+145*x[i],320-145*y[i]) for i in tri],c))
+              for _,xy,c in sorted(faces,key=lambda x:x[0]):dr.polygon(xy,fill=c)
+              return im
+          frames=[render(t) for t in np.linspace(0,1,25)]
+          comparison=Image.new('RGB',(1280,640));comparison.paste(frames[0],(0,0));comparison.paste(frames[-1],(640,0));comparison.save(out/(v+'.png'))
+          frames[0].save(out/(v+'.gif'),save_all=True,append_images=frames[1:]+frames[-2:0:-1],duration=70,loop=0)
+          assert struct.unpack_from('<I',glb,8)[0]==len(glb)
+          print('GLB generated',v,len(glb))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vigil-r05-${{ matrix.variant }}
+          path: delivery/
